@@ -381,9 +381,10 @@ async function ocrReport(source, prog, psm) {
   const lines = (d.lines || []).filter(l => l.text.trim() && (l.confidence >= 35 || /^\s*(conclusion|impression|comment|opinion|summary)/i.test(l.text)));
   const text = lines.map(l => l.text.replace(/\n$/, "")).join("\n");
   const hi = lines.findIndex(l => /^\s*(conclusions?|impressions?|comments?|opinion|summary)\b/i.test(l.text));
-  const sec = (hi >= 0 ? lines.slice(hi + 1, hi + 7) : lines).filter(l => l.text.trim().length > 8);
+  const sec = (hi >= 0 ? lines.slice(hi + 1, hi + 14) : lines).filter(l => l.text.trim().length > 8);
   const conf = sec.length ? sec.reduce((a, l) => a + l.confidence, 0) / sec.length : d.confidence;
-  return { text, conf };
+  const worst = sec.length ? Math.min(...sec.map(l => l.confidence)) : conf;
+  return { text, conf: worst < 50 ? Math.min(conf, 74) : conf }; // one smudged line is enough to ask for a look
 }
 function prepForOcr(img) {
   // upscale small photos, downscale huge ones, grayscale + contrast stretch
@@ -693,7 +694,7 @@ const HEADINGS = [
   ["opinion", /\b(opinion)\b/i], ["comment", /\b(comments?)\b/i],
   ["summary", /\b(summary)\b/i], ["interpretation", /\b(interpretation)\b/i]
 ];
-const STOP = /^\s*(reported\s+by|report(ed)?\s+(date|on)|electronically\s+(signed|verified)|verified\s+by|authori[sz]ed\s+by|signed\s+(by|electronically)|dictated|transcribed|typed\s+by|radiologist|consultant\s+radiologist|dr\.?\s+[a-z]+.*\b(frcr|radiolog)|gmc\b|this\s+report|page\s+\d+\s+of|end\s+of\s+report|recommendations?\s*:|addendum|findings\s*:|technique\s*:|clinical\s+(details|history|indication)\s*:|history\s*:|(kind\s+|best\s+)?regards|thank\s*(you|s)\b|sincerely|yours\s+(faithfully|sincerely)|(dr|prof)\.?\s+[A-Z]|registrar|radiographer|consultant\b|reporting\b|m\.?b\.?\s?ch\.?b|mmed|fc\s*rad|f\.?r\.?c\.?r|hpcsa|mp\s*\d|pr\s*no|practice\s+no|\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}\s*(\d{1,2}:\d{2})?\s*$)/i;
+const STOP = /^\s*(reported\s+by|report(ed)?\s+(date|on)|electronically\s+(signed|verified)|verified\s+by|authori[sz]ed\s+by|signed\s+(by|electronically)|dictated|transcribed|typed\s+by|radiologist|consultant\s+radiologist|dr\.?\s+[a-z]+.*\b(frcr|radiolog)|gmc\b|this\s+report|page\s*\d+\s*o?f\b|end\s+of\s+report|recommendations?\s*:|addendum|findings\s*:|technique\s*:|clinical\s+(details|history|indication)\s*:|history\s*:|(kind\s+|best\s+)?regards|thank\s*(you|s)\b|sincerely|yours\s+(faithfully|sincerely)|(dr|prof)\.?\s+[A-Z]|registrar|radiographer|consultant\b|reporting\b|m\.?b\.?\s?ch\.?b|mmed|fc\s*rad|f\.?r\.?c\.?r|hpcsa|mp\s*\d|pr\s*no|practice\s+no|\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}\s*(\d{1,2}:\d{2})?\s*$)/i;
 // a signature that runs on at the end of a conclusion line: cut it off
 const SIG_INLINE = /\s*(?:[-–—,;]\s*)?\b(?:(?:Dr|Prof)\.?\s+[A-Z][\w.'’\- ]{1,40}|MB\.?\s?Ch\.?B|MMed|FC\s*Rad|FRCR|HPCSA|(?:Kind\s+|Best\s+)?Regards|Thank\s+you)\b.*$/s;
 function findConclusion(raw) {
@@ -719,8 +720,8 @@ function findConclusion(raw) {
     }
     const out = body.join("\n").replace(/\n{2,}/g, "\n").trim();
     const bullet = l => l.replace(/^[«»+•·*©®°¢~>]+\s*/, "- ");
-    const advice = l => /\b(is|are)\s+(strongly\s+)?(recommended|advised|suggested)\b|^(-\s*)?(please|kindly)?\s*(urgent\s+)?(clinical\s+correlation|correlate|recommend|suggest|advise|referral|consider\s+(referral|consult))|\bconsult(ation)?\s+(is\s+)?(recommended|advised|suggested)/i.test(l);
-    let clean = out.split("\n").map(l => bullet(l.replace(SIG_INLINE, "").trim())).filter(l => l.replace(/^- /, "").trim() && !advice(l)).join("\n");
+    const advice = l => /\b(advised|recommended|suggested|recommend|advise|suggest)\b|\bclinical\s+correlation\b|\bcorrelate\b|\b(is|are)\s+(strongly\s+)?(recommended|advised|suggested)\b|^(-\s*)?(please|kindly)?\s*(urgent\s+)?(clinical\s+correlation|correlate|recommend|suggest|advise|referral|consider\s+(referral|consult))|\bconsult(ation)?\s+(is\s+)?(recommended|advised|suggested)/i.test(l);
+    let clean = out.split("\n").map(l => bullet(l.replace(SIG_INLINE, "").trim())).filter(l => /[A-Za-z]{4,}/.test(l) && !advice(l)).join("\n");
     // an addendum after the conclusion is part of the answer: keep its text, drop the "Version 1 from <date> of <doctor>" header
     const ai = lines.findIndex((l, i) => i > hit && /^\s*addendum\b/i.test(l));
     if (ai >= 0) {
@@ -1200,7 +1201,7 @@ async function readMedia(f, prog) {
   if (isPdf) { m.data = await fileToDataURL(f); text = await pdfText(f, prog); m.pages = await pdfPages(f, 12); m.thumb = await shrink(m.pages[0], 240); }
   else if (isText) { text = await f.text(); m.data = await fileToDataURL(f); }
   else { const img = await fileToImage(f); m.data = drawScaled(img, 2000).toDataURL("image/jpeg", 0.85); m.type = "image/jpeg"; m.thumb = drawScaled(img, 240).toDataURL("image/jpeg", 0.7);
-    const r = await ocrReport(prepForOcr(img), prog, "6"), res = interpretReport(r.text);
+    const r = await ocrReport(prepForOcr(img), prog, "6"), res = interpretReport(r.text, true);
     if (res.kind !== "doc" && r.conf < 75) res.unsure = true; // blurry photo: flag it so the original gets a look
     Object.assign(m, res); return m.kind === "doc" ? Object.assign(m, { kind: "image" }) : m; }
   Object.assign(m, interpretReport(text));
@@ -1208,9 +1209,26 @@ async function readMedia(f, prog) {
   return m;
 }
 async function shrink(src, max) { if (!src) return ""; const img = new Image(); img.src = src; await img.decode(); return drawScaled(img, max).toDataURL("image/jpeg", 0.7); }
-function interpretReport(text) {
+const OCR_KEEP = /^(no|nil|a|an|in|on|the|and|or|of|at|to|for|old|new|hb|na|k|cl|wcc|wbc|plt|mcv|mch|esr|crp|rbc|hct|inr|ct|mri|us|ent|mdt|rul|rll|lul|lll)[;:,.]?$/i;
+function cleanOcrLine(l) {
+  // photos pick up margin specks and ring-binder marks as stray letters at either end of a line
+  let w = l.trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < w.length && !OCR_KEEP.test(w[i]) && /^[^A-Za-z]+$|^[A-Za-z]{1,3}[;:,.|]?$/.test(w[i])) i++;
+  if (i > 0 && i < w.length && (OCR_KEEP.test(w[i]) || /^[A-Z][a-z]{3,}/.test(w[i]))) w = w.slice(i);
+  const junkEnd = t => /^[|!¦_~=:;,.\-—'"`]+$|^[0-9|]{1,2}$/.test(t);
+  while (w.length > 1 && junkEnd(w.at(-1))) w.pop();
+  // short stray letters after a full stop
+  let j = w.length; while (j > 1 && (junkEnd(w[j - 1]) || /^[A-Za-z]{1,3}$/.test(w[j - 1]))) j--;
+  if (j < w.length && /[.:,;]$/.test(w[j - 1] || "")) w = w.slice(0, j);
+  let out = w.join(" ");
+  const h = out.match(/^(conclusions?|impressions?|comments?|opinion|summary)\b\s*[:;]?\s+\S{1,3}$/i);
+  return h ? h[1] + ":" : out;
+}
+function interpretReport(text, ocr) {
   // CT: Conclusion / Comment / Impression. Bloods: Na, K, urea, creatinine, WCC, Hb, platelets. Micro: culture / Gram stain.
-  const t = (text || "").trim(); if (t.length < 20) return { kind: "doc" };
+  let t = (text || "").trim(); if (t.length < 20) return { kind: "doc" };
+  if (ocr) t = t.split("\n").map(cleanOcrLine).join("\n");
   const radiology = /\b(CT|C\.T\.|computed\s+tomograph\w*|MRI|X-?ray|radiograph\w*|ultrasound|radiolog\w*|contrast|axial|non[-\s]?contrast|angiogra\w*)\b/i.test(t);
   const concl = findConclusion(t);
   const labs = extractLabValues(t);
@@ -1220,11 +1238,18 @@ function interpretReport(text) {
     return { kind: "ct", title, summary: concl.text, date: reportDate(t, "ct") };
   }
   if (labs.count) return { kind: "lab", title: labs.title, summary: labs.notes, date: reportDate(t, "lab") };
+  // page 2 of a radiology report: no heading, the conclusion simply carries on under the letterhead
+  if (/department\s+of\s+radiology|radiology\s+department/i.test(t) && !/findings\s*:/i.test(t)) {
+    const L = t.split("\n"), start = L.findIndex(l => /enquiries|tel\s*[:.]/i.test(l));
+    const fake = "Conclusion:\n" + L.slice(start + 1).join("\n");
+    const c = start >= 0 && findConclusion(fake);
+    if (c) return { kind: "ct", title: "Report (continued)", summary: c.text, date: reportDate(t, "ct") };
+  }
   return { kind: "doc" };
 }
 function mediaTag(m) {
   if (m.kind === "ct") { const t = m.title || ""; return /x-?ray|radiograph/i.test(t) ? "X-ray" : /\bMRI?\b/i.test(t) ? "MRI" : /ultrasound|sonar|\bUS\b/i.test(t) ? "US" : "CT"; }
-  if (m.kind === "lab") return m.title === "Micro" ? "Micro" : /micro/i.test(m.title || "") ? "Bloods / micro" : "Bloods";
+  if (m.kind === "lab") { const t = m.title || ""; return /rejected/i.test(t) && !/FBC|U&E|Micro|CSF/.test(t) ? "Rejected" : /FBC|U&E/.test(t) ? (/Micro|CSF/.test(t) ? "Bloods / micro" : "Bloods") : /CSF/.test(t) ? "CSF" : "Micro"; }
   return MEDIA_KIND[m.kind] || "";
 }
 function openMedia(m) {
@@ -1359,20 +1384,23 @@ function reportDate(raw, kind) {
 
 /* ---------- lab values (read on the device) ---------- */
 const LAB_TESTS = [
+  ["Na", /(?:\bSodium\b|\bNa\b\+?)/i, /(\d{3})/, 90, 200],
+  ["K", /(?:\bPotassium\b|\bK\b\+?)/, /(\d(?:[.,]\d{1,2})?)/, 1, 10],
   ["Hb", /\b(?:Hb|HGB|Ha?emoglobin)\b/i, /(\d{1,2}(?:[.,]\d{1,2})?)/, 2, 25],
   ["WCC", /\b(?:WCC|WBC|White\s*(?:cell|blood\s*cell)s?(?:\s*count)?|Leu[ck]ocytes?)\b/i, /(\d{1,3}(?:[.,]\d{1,2})?)/, 0.1, 300],
   ["Plt", /\b(?:Plt|PLT|Platelets?(?:\s*count)?|Thrombocytes?)\b/i, /(\d{1,4})/, 1, 2500],
   ["Urea", /\b(?:Urea|BUN)\b/i, /(\d{1,3}(?:[.,]\d{1,2})?)/, 0.5, 60],
   ["Creat", /\b(?:Creat(?:inine)?)\b/i, /(\d{1,4})/, 10, 3000],
-  ["Na", /(?:\bSodium\b|\bNa\b\+?)/i, /(\d{3})/, 90, 200],
-  ["K", /(?:\bPotassium\b|\bK\b\+?)/, /(\d(?:[.,]\d{1,2})?)/, 1, 10]
 ];
+const LAB_ORDER = ["Na", "K", "Urea", "Creat", "WCC", "Hb", "Plt"]; // the order RK reads them
 function extractLabValues(raw) {
   const lines = raw.replace(/\r/g, "").split("\n").map(l => l.replace(/[ \t]+/g, " ").trim());
   const got = [];
   for (const [name, re, numRe, lo, hi] of LAB_TESTS) {
     for (const l of lines) {
+      if (/\bindex\b|requested|reference\s+range|^\s*CSF\b/i.test(l)) continue;
       const m = l.match(re); if (!m) continue;
+      if (name === "Plt" && /clump/i.test(l)) { got.push("Plt clumped"); break; }
       const after = l.slice(m.index + m[0].length).replace(/^[^\d]{0,30}?(?=\d)/, "");
       if (/^(?:\d+\s*[-–]\s*\d)/.test(after) && !/\d\s+\d/.test(after)) continue; // only a reference range on this line
       const n = after.match(new RegExp("^" + numRe.source));
@@ -1383,19 +1411,16 @@ function extractLabValues(raw) {
       break;
     }
   }
-  // microbiology: culture, Gram stain, organism and sensitivities
-  const micro = []; let take = 0;
-  for (const l of lines) {
-    if (/\b(cultures?|gram\s*stain|gram[-\s]?(positive|negative)|organisms?|isolated|no\s+growth|sensitivit|susceptib|MC\s*&\s*S|resistant)\b/i.test(l)) take = 6;
-    if (/^(authori[sz]ed|reported|verified|signed|page\s+\d|printed|end of report)/i.test(l)) { take = 0; continue; }
-    if (take > 0 && l) { micro.push(l); take--; } else if (!l) take = Math.min(take, 1);
-    if (micro.join(" ").length > 500) break;
-  }
-  const mic = microSummary(lines);
-  const microText = mic || (micro.length ? micro.join("; ") : "");
-  const notes = [got.length ? "Bloods: " + got.join(", ") : "", microText ? "Micro: " + microText : ""].filter(Boolean).join("\n");
-  const title = [got.some(g => /^(Hb|WCC|Plt)/.test(g)) ? "FBC" : "", got.some(g => /^(Urea|Creat|Na|K) /.test(g)) ? "U&E" : "", micro.length ? "Micro" : ""].filter(Boolean).join(", ");
-  return { notes, title, count: got.length + (micro.length ? 1 : 0) };
+  got.sort((a, b) => LAB_ORDER.indexOf(a.split(" ")[0]) - LAB_ORDER.indexOf(b.split(" ")[0]));
+  const microText = microSummary(lines);
+  // CSF chemistry (protein, glucose) sits in chemical pathology
+  const csf = [["prot", /^\s*CSF\s+protein\s+(\d+(?:[.,]\d+)?)/i], ["glu", /^\s*CSF\s+glucose\s+(\d+(?:[.,]\d+)?)/i]].map(([k, re]) => { const l = lines.find(x => re.test(x)); return l ? k + " " + l.match(re)[1] : ""; }).filter(Boolean);
+  // a rejected request with no results: say why
+  const rej = !got.length && !microText && !csf.length && lines.some(l => /tests?\s+rejected|rejected\s*:/i.test(l))
+    ? (lines.find(l => /no\s+test|not\s+done|insufficient|unlabel|haemoly|clotted\s+sample|leak|wrong|incorrect|expired/i.test(l)) || "see report").replace(/^\s*test\s+request\s+details\s*/i, "") : "";
+  const notes = [got.length ? "Bloods: " + got.join(", ") : "", csf.length ? "CSF: " + csf.join(", ") : "", microText ? "Micro: " + microText : "", rej ? "Rejected: " + rej : ""].filter(Boolean).join("\n");
+  const title = [got.some(g => /^(Hb|WCC|Plt)/.test(g)) ? "FBC" : "", got.some(g => /^(Urea|Creat|Na|K) /.test(g)) ? "U&E" : "", csf.length ? "CSF" : "", microText ? "Micro" : "", rej ? "Rejected" : ""].filter(Boolean).join(", ");
+  return { notes, title, count: got.length + csf.length + (microText ? 1 : 0) + (rej ? 1 : 0) };
 }
 
 const GENERA = "Staphylococcus|Streptococcus|Enterococcus|Escherichia|Klebsiella|Pseudomonas|Acinetobacter|Enterobacter|Proteus|Serratia|Citrobacter|Morganella|Salmonella|Shigella|Haemophilus|Moraxella|Neisseria|Stenotrophomonas|Bacillus|Corynebacterium|Nocardia|Candida|Aspergillus|Fusarium|Cryptococcus|Mycobacterium|Clostridi(?:um|oides)|Bacteroides";
@@ -1411,9 +1436,13 @@ function orgAbbr(name) {
 }
 function microSummary(lines) {
   // Gram stain, organism(s) and sensitivities in one short line
-  lines = lines.filter(l => !/tests?\s+requested|requested\s*:/i.test(l));
+  // NHLS reports put chemistry and haematology first: read only the microbiology section when there is one
+  const mi = lines.findIndex(l => /^\s*microbiology\s*$/i.test(l));
+  if (mi >= 0) lines = lines.slice(mi + 1);
+  lines = lines.filter(l => !/tests?\s+requested|requested\s*:|^\s*#\s*test\s+not/i.test(l));
   const txt = lines.join("\n"), parts = [];
-  const spec = txt.match(/specimen(?:\s+(?:received|type|source))?\s*:\s*([^\n]{3,60})/i);
+  let spec = txt.match(/specimen(?:\s+(?:received|type|source))?\s*:\s*([^\n]{3,60})/i);
+  if (spec && /^\s*(clotted|EDTA|citrate|fluoride|heparin\w*)?\s*(blood|serum|plasma)\s*$/i.test(spec[1])) spec = null; // tube type, not a site
   if (spec) parts.push(spec[1].trim().replace(/\s+/g, " ").replace(/\s*\((superficial|deep)\)/i, "").replace(/^swab\s*\(([^)]+)\)$/i, "$1 swab").replace(/[.;,]$/, ""));
   // NHLS layout: "Gram Stain:" on its own line, then one finding per line ("Gram positive cocci   Scanty (1+)")
   const gi = lines.findIndex(l => /^\s*gram\s*stain\s*:?\s*$/i.test(l));
@@ -1436,7 +1465,8 @@ function microSummary(lines) {
     if (/^(authori[sz]ed|not\s+authori[sz]ed|--\s*end|end\s+of|S\s*-\s*Sensitive|gram\s*stain|comment)/i.test(t)) break;
     cult.push(t);
   }
-  const ctxt = cult.length ? cult.join("\n") : txt;
+  const NEG = /\bnot\s+(detected|observed|isolated|seen|found)\b|\bnegative\b|\bnon[-\s]?reactive\b/i;
+  const ctxt = (cult.length ? cult : lines).filter(l => !NEG.test(l)).join("\n");
   const orgRe = new RegExp("\\b(?:(?:" + GENERA + ")\\s+(?:[a-z]{3,}|spp?\\.?)|(?:MRSA|ESBL[^\\n,;]{0,20})|coagulase[-\\s]negative\\s+staphylococc\\w*|(?:E|S|K|P)\\.\\s?(?:coli|aureus|pneumoniae|aeruginosa|epidermidis))(?:[^\\n(]*\\(([A-Z]{4,6})\\))?", "g");
   const orgs = []; let om;
   while ((om = orgRe.exec(ctxt))) { const name = om[0].replace(/\s*\([A-Z]{4,6}\)$/, "").replace(/\s+subsp\b.*$/i, "").trim(); if (!orgs.some(o => o.name === name)) orgs.push({ name, code: om[1] || "", S: [], R: [], I: [] }); }
@@ -1459,7 +1489,22 @@ function microSummary(lines) {
   if (orgs.length) parts.push("Culture: " + orgs.map(o => orgAbbr(o.name)).join(", ")); // sensitivities stay on the original report
   else if (none) parts.push("Culture: " + none[1].trim().toLowerCase().replace(/^an?\s+/, "").replace(/\s+isolated$/, ""));
   else if (cult.length) parts.push("Culture: " + cult[0].replace(/[.;,]$/, "").replace(/\bidentification\b/i, "ID"));
-  return parts.join(". ");
+  // other microbiology tests seen on NHLS reports
+  const val = re => { const l = lines.find(x => re.test(x)); return l ? l.replace(re, "").trim() : ""; };
+  const ink = lines.find(l => /encapsulated\s+yeasts?|cryptococc/i.test(l) && !/^tests?/i.test(l));
+  if (ink) parts.push("India ink " + (NEG.test(ink) ? "neg" : "POS"));
+  const crag = lines.find(l => /cryptococcal\s+antigen|CrAg/i.test(l) && /(positive|negative|detected)/i.test(l));
+  if (crag) parts.push("CrAg " + (NEG.test(crag) ? "neg" : "POS"));
+  const tb = lines.find(l => /mycobacterium\s+tuberculosis|MTB\b/i.test(l) && /(detected|positive|negative)/i.test(l));
+  if (tb) parts.push("TB PCR " + (NEG.test(tb) ? "neg" : "POS" + (/rif\w*\s+resistan\w*\s+detected/i.test(txt) ? ", Rif resistant" : "")));
+  const rpr = val(/^\s*RPR\s*(?:screen|result)?\s*(?=(?:non[-\s]?)?reactive)/i), titre = val(/^\s*RPR\s*titre\s*/i);
+  if (rpr && /reactive/i.test(rpr)) parts.push("RPR " + rpr.toLowerCase() + (titre && !NEG.test(rpr) ? " 1:" + titre.replace(/^1\s*:\s*/, "") : ""));
+  const tpha = lines.find(l => /\b(TPHA|TPPA|treponem\w*)\b/i.test(l) && /(reactive|positive|negative)/i.test(l));
+  if (tpha) parts.push(tpha.match(/\b(TPHA|TPPA|treponemal\s+\w+|treponema\s+\w+)\b/i)[1] + " " + (NEG.test(tpha) ? "neg" : "pos"));
+  const cells = ["Polymorphs", "Lymphocytes", "Erythrocytes"].map(k => { const l = lines.find(x => new RegExp("^\\s*" + k + "\\s+\\d", "i").test(x)); return l ? { Polymorphs: "polys", Lymphocytes: "lymphs", Erythrocytes: "RBC" }[k] + " " + l.match(/(\d+(?:\.\d+)?)/)[1] : ""; }).filter(Boolean);
+  if (cells.length) parts.push("Cells: " + cells.join(", "));
+  // only a specimen line is not a result
+  return parts.length > (spec ? 1 : 0) ? parts.join(". ") : "";
 }
 
 function handoverMicro(p) {
