@@ -86,6 +86,11 @@ label.f span{letter-spacing:.03em}
 .empty{text-align:center;color:var(--muted);padding:40px 16px;border:1px dashed var(--line);border-radius:var(--r);margin-top:16px}
 .pill{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;border-radius:999px;padding:3px 10px;white-space:nowrap;align-self:start}
 .pill::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
+.d-todo{color:var(--amber);background:var(--amber-soft);max-width:60vw;overflow:hidden;text-overflow:ellipsis}
+.todo-chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.todo-chips button{border-radius:999px;min-height:40px;padding:6px 16px;font-size:15px}
+.todo-chips button[aria-pressed="false"]{background:var(--surface);color:var(--fg);border-color:var(--line)}
+.todo-chips button[aria-pressed="true"]{border-color:var(--amber);background:var(--amber-soft);color:var(--amber)}
 .d-awaiting,.d-consult,.d-social{color:var(--amber);background:var(--amber-soft)}
 .d-discharged{color:var(--green);background:var(--green-soft)}
 .d-transferred{color:var(--blue);background:var(--blue-soft)}
@@ -242,7 +247,7 @@ figcaption{font-size:13px;color:var(--muted);margin-top:4px}
 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-cam" viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></symbol>
-  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
   <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
@@ -270,6 +275,8 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const icon = n => `<svg class="i"><use href="#i-${n}"/></svg>`;
 const abs = p => new URL(p, location.href).href;
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const TODO_PRESETS = ["S/W", "Scan", "Transfer", "Discuss"];
+const todoPill = p => !isPast(p) && (p.todo || "").trim() ? `<span class="pill d-todo">${esc(p.todo.trim())}</span>` : "";
 const DISPO_CHOICES = ["awaiting", "consult", "social", "discharged"];
 const DISPO = { // older records may still hold transferred / other
   awaiting: "Awaiting surgery", consult: "Awaiting consult", social: "Awaiting social worker", discharged: "Discharged", transferred: "Transferred", inpatient: "Other"
@@ -755,7 +762,7 @@ let patients = [];
 function blank() {
   return { id: uid(), created: new Date().toISOString(), updated: new Date().toISOString(),
     name: "", dob: "", sex: "", mrn: "", nhs: "", ward: mainWard(), consultant: "", address: "", admitted: new Date().toISOString().slice(0,10),
-    sticker: null, stickerText: "", diagnosis: "", comorbid: "", treatment: "", plan: "", meds: [], labs: [], ct: [], dispo: "", dispoNote: "", dispoDate: "", photos: [], notes: "", media: [], v2: true };
+    sticker: null, stickerText: "", diagnosis: "", comorbid: "", treatment: "", plan: "", meds: [], labs: [], ct: [], dispo: "", dispoNote: "", dispoDate: "", photos: [], notes: "", media: [], todo: "", v2: true };
 }
 async function load() {
   await store.ready();
@@ -819,7 +826,7 @@ function renderList(past = false) {
       .sort((a, b) => past ? (b.dispoDate || b.updated || "").localeCompare(a.dispoDate || a.updated || "") : (b.updated || "").localeCompare(a.updated || ""));
     const card = p => `<li><button class="pcard" data-id="${p.id}">
         <span class="nm">${esc(p.name || "Unnamed patient")}</span>
-        ${past && p.dispo ? `<span class="pill d-${p.dispo}">${esc(DISPO[p.dispo])}${past && p.dispoDate ? " " + esc(fmtDate(p.dispoDate)) : ""}</span>` : "<span></span>"}
+        ${past && p.dispo ? `<span class="pill d-${p.dispo}">${esc(DISPO[p.dispo])}${past && p.dispoDate ? " " + esc(fmtDate(p.dispoDate)) : ""}</span>` : todoPill(p) || "<span></span>"}
         <span class="meta"><span class="mono">${p.mrn ? "PMI " + esc(p.mrn) : "No PMI"}</span>${ageOf(p) || p.sex ? `<span>${esc([ageOf(p), p.sex].filter(Boolean).join(" · "))}</span>` : ""}${p.ward ? `<span>${esc(p.ward)}</span>` : ""}${p.example ? `<span class="tag">Example</span>` : ""}</span>
         ${(p.notes || p.diagnosis) ? `<span class="dx">${esc((p.notes || p.diagnosis).split("\n")[0])}</span>` : ""}
       </button></li>`;
@@ -1004,7 +1011,7 @@ function detHead(p) {
     <span>PMI <b class="mono">${esc(p.mrn || "–")}</b></span><span>${esc(ageOf(p) || "Age –")}${p.sex ? " · " + (p.sex === "M" ? "male" : "female") : ""}</span>
     ${p.ward ? `<span>${esc(p.ward)} · ${wardGroup(p) === "in" ? "Inpatient" : "Outlier"}</span>` : ""}
     ${p.admitted ? `<span>Admitted ${esc(fmtDate(p.admitted))} · day ${admDay(p)}</span>` : ""}
-    ${isPast(p) ? `<span class="pill d-${p.dispo}">${esc(DISPO[p.dispo] || p.dispo)}${p.dispoDate ? " " + esc(fmtDate(p.dispoDate)) : ""}</span>` : ""}</div>`;
+    ${isPast(p) ? `<span class="pill d-${p.dispo}">${esc(DISPO[p.dispo] || p.dispo)}${p.dispoDate ? " " + esc(fmtDate(p.dispoDate)) : ""}</span>` : `<span id="todopill">${todoPill(p)}</span>`}</div>`;
 }
 function renderSummary(id) { renderPatient(id, null); }
 function renderPatient(id, openSec) {
@@ -1026,6 +1033,12 @@ function renderPatient(id, openSec) {
       <div class="row" style="justify-content:space-between"><div id="delzone"><button class="ghost danger" id="del">Delete this patient</button></div><button class="primary cs-save">Save</button></div>
     </div>
   </section>
+
+  ${isPast(p) ? "" : `<section class="sec" aria-labelledby="h-todo">
+    <div class="sec-h"><h2 id="h-todo">To do</h2><button class="ghost" id="tododone" ${(p.todo || "").trim() ? "" : "hidden"}>${icon("check")}Done</button></div>
+    <div class="todo-chips" id="todochips">${TODO_PRESETS.map(t => `<button type="button" data-todo="${esc(t)}" aria-pressed="${p.todo === t}">${esc(t)}</button>`).join("")}</div>
+    <input id="todotext" type="text" aria-label="Other priority" value="${esc(TODO_PRESETS.includes(p.todo) ? "" : p.todo || "")}">
+  </section>`}
 
   <section class="sec" aria-labelledby="h-notes">
     <h2 id="h-notes">Notes</h2>
@@ -1066,6 +1079,14 @@ function renderPatient(id, openSec) {
     if (p.unsure && p.unsure.includes(el.dataset.k)) { p.unsure = p.unsure.filter(k => k !== el.dataset.k); el.classList.remove("unsure"); }
     autosave(); }));
   (p.unsure || []).forEach(k => $("#" + k)?.classList.add("unsure"));
+  const setTodo = v => { p.todo = v; $("#todopill") && ($("#todopill").innerHTML = todoPill(p));
+    $("#todochips").querySelectorAll("[data-todo]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.todo === v)));
+    $("#tododone").hidden = !v.trim(); autosave(); };
+  if ($("#todochips")) {
+    $("#todochips").querySelectorAll("[data-todo]").forEach(b => b.onclick = () => { const v = p.todo === b.dataset.todo ? "" : b.dataset.todo; $("#todotext").value = ""; setTodo(v); });
+    $("#todotext").addEventListener("input", e => setTodo(e.target.value));
+    $("#tododone").onclick = () => { $("#todotext").value = ""; setTodo(""); toast("Done"); };
+  }
   $("#notes").addEventListener("input", e => { const r = Math.min(18, Math.max(5, e.target.value.split("\n").length + 1)); if (e.target.rows < r) e.target.rows = r; });
 
   // details: tap the name to expand, Save (or the name again) to fold
