@@ -26,7 +26,7 @@ if ("serviceWorker" in navigator) {
 </body></html>'''
 os.makedirs('../docs', exist_ok=True)
 open('../docs/index.html', 'w').write(head + src + tail)
-for d in ['lib', 'lang']:
+for d in ['lib', 'lang', 'hw']:
     if os.path.exists('../docs/' + d): shutil.rmtree('../docs/' + d)
     shutil.copytree(d, '../docs/' + d)
 shell = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png']
@@ -34,6 +34,9 @@ libs = sorted(os.path.join(r, f).replace('\\', '/') for d in ['lib', 'lang'] for
 h = hashlib.sha1()
 for f in libs: h.update(f.encode()); h.update(open(f, 'rb').read())
 libver = h.hexdigest()[:10]
+hh = hashlib.sha1()
+for f in sorted(os.path.join(r, f) for r, _, fs in os.walk('hw') for f in fs): hh.update(f.encode()); hh.update(str(os.path.getsize(f)).encode())
+hwver = hh.hexdigest()[:10]
 files = shell + libs
 open('../docs/sw.js', 'w').write('''// Offline cache. The small app shell is refreshed with every update; the 12 MB readers are
 // cached separately and only downloaded again when they change.
@@ -45,12 +48,18 @@ self.addEventListener("install", e => e.waitUntil((async () => {
   for (const u of LIB_FILES) if (!(await lc.match(u))) await lc.add(new Request(u, { cache: "reload" }));
   await self.skipWaiting();
 })()));
-self.addEventListener("activate", e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== SHELL && k !== LIBS).map(k => caches.delete(k)))).then(() => self.clients.claim())));
+// The handwriting reader (~85 MB) is not downloaded with the app: it is saved the first time it is used, then kept.
+const HW = "wpl-hw-%s";
+self.addEventListener("activate", e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== SHELL && k !== LIBS && k !== HW).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener("fetch", e => {
   if (e.request.method !== "GET") return;
+  if (new URL(e.request.url).pathname.includes("/hw/")) {
+    e.respondWith(caches.open(HW).then(c => c.match(e.request, { ignoreSearch: true }).then(r => r || fetch(e.request).then(res => { if (res.ok) c.put(e.request, res.clone()); return res; }))));
+    return;
+  }
   e.respondWith(caches.match(e.request, { ignoreSearch: true }).then(r => r || fetch(e.request)));
 });
-''' % (ver, libver, json.dumps(shell), json.dumps(libs)))
+''' % (ver, libver, json.dumps(shell), json.dumps(libs), hwver))
 json.dump({"name": "Ward Patient Log", "short_name": "Patient Log", "start_url": "./", "scope": "./", "display": "standalone",
   "background_color": "#f3f5f8", "theme_color": "#1f4fb8",
   "icons": [{"src": "icon-192.png", "sizes": "192x192", "type": "image/png"}, {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]},

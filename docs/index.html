@@ -667,6 +667,94 @@ function parseSticker(raw) {
   Object.keys(out).forEach(k => { if (!out[k]) delete out[k]; });
   return out;
 }
+/* ---------- handwriting reader (TrOCR small, runs on the phone; ~85 MB downloaded once, then kept offline) ---------- */
+let hwPipe = null;
+async function hwReader(prog) {
+  if (hwPipe) return hwPipe;
+  const T = await import(abs("hw/transformers.min.js"));
+  Object.assign(T.env, { allowRemoteModels: false, allowLocalModels: true, localModelPath: abs("hw/models/"), useBrowserCache: false });
+  T.env.backends.onnx.wasm.wasmPaths = abs("hw/");
+  T.env.backends.onnx.wasm.numThreads = 1;
+  const seen = {};
+  const cb = d => { if (d.status === "progress" && d.total) { seen[d.file] = [d.loaded, d.total];
+    const [a, b] = Object.values(seen).reduce((s, [l, t]) => [s[0] + l, s[1] + t], [0, 0]);
+    prog(`Loading the handwriting reader (first time only, ${Math.round(b / 1e6)} MB)`, a / b); } };
+  prog("Loading the handwriting reader", 0);
+  hwPipe = await T.pipeline("image-to-text", "Xenova/trocr-small-handwritten", { dtype: "q8", device: "wasm", progress_callback: cb });
+  return hwPipe;
+}
+function hwLines(img) {
+  // split a photo of handwriting into lines of writing: dark pixels against the local background, counted row by row
+  const W0 = img.naturalWidth || img.width, H0 = img.naturalHeight || img.height, sc = Math.min(1, 1600 / W0);
+  const W = Math.round(W0 * sc), H = Math.round(H0 * sc);
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(img, 0, 0, W, H);
+  const px = x.getImageData(0, 0, W, H).data, g = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) g[i] = px[i * 4] * .299 + px[i * 4 + 1] * .587 + px[i * 4 + 2] * .114;
+  const I = new Float64Array((W + 1) * (H + 1));
+  for (let y = 0; y < H; y++) { let r = 0; for (let xx = 0; xx < W; xx++) { r += g[y * W + xx]; I[(y + 1) * (W + 1) + xx + 1] = I[y * (W + 1) + xx + 1] + r; } }
+  const R = Math.max(8, Math.round(W / 40)), ink = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) { const y0 = Math.max(0, y - R), y1 = Math.min(H, y + R);
+    for (let xx = 0; xx < W; xx++) { const x0 = Math.max(0, xx - R), x1 = Math.min(W, xx + R);
+      const mean = (I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+      ink[y * W + xx] = g[y * W + xx] < mean * 0.78 && g[y * W + xx] < 200 ? 1 : 0; } }
+  const row = new Float32Array(H);
+  for (let y = 0; y < H; y++) { let n = 0; for (let xx = 0; xx < W; xx++) n += ink[y * W + xx]; row[y] = n / W; }
+  for (let y = 0; y < H; y++) if (row[y] > 0.45) { row[y] = 0; for (let xx = 0; xx < W; xx++) ink[y * W + xx] = 0; } // ruled lines and edges
+  const on = Array.from(row, (v, y) => (row[y - 1] || 0) + v + (row[y + 1] || 0) > 0.012);
+  let runs = []; for (let y = 0; y < H; y++) if (on[y]) { const s = y; while (y < H && on[y]) y++; runs.push([s, y]); }
+  runs = runs.filter(([a, b]) => b - a >= 6);
+  if (!runs.length) return [];
+  // lines that touch (tall loops and tails) come as one band: split it at a deep valley in the ink count
+  const sm = Array.from(row, (v, y) => ((row[y - 2] || 0) + (row[y - 1] || 0) + v + (row[y + 1] || 0) + (row[y + 2] || 0)) / 5);
+  const split = ([a, b]) => {
+    if (b - a < 30) return [[a, b]];
+    let best = -1, bv = Infinity;
+    for (let y = a + Math.round((b - a) * 0.25); y < a + Math.round((b - a) * 0.75); y++) if (sm[y] < bv) { bv = sm[y]; best = y; }
+    const top = Math.max(...sm.slice(a, best)), bot = Math.max(...sm.slice(best, b));
+    return best > 0 && bv < 0.3 * Math.min(top, bot) ? [...split([a, best]), ...split([best, b])] : [[a, b]];
+  };
+  // join the pieces of one line first (dots, accents), then split lines that touch
+  let med = runs.map(([a, b]) => b - a).sort((a, b) => a - b)[runs.length >> 1];
+  const joined = [runs[0].slice()];
+  for (const r of runs.slice(1)) { const last = joined.at(-1); if (r[0] - last[1] < med * 0.3) last[1] = r[1]; else joined.push(r.slice()); }
+  const merged = joined.flatMap(split);
+  med = merged.map(([a, b]) => b - a).sort((a, b) => a - b)[merged.length >> 1];
+  const out = [];
+  for (const [a, b] of merged.filter(([a, b]) => b - a >= med * 0.45).slice(0, 14)) {
+    const pad = Math.round((b - a) * 0.25), y0 = Math.max(0, a - pad), y1 = Math.min(H, b + pad);
+    let l = W, r = 0;
+    for (let y = a; y < b; y++) for (let xx = 0; xx < W; xx++) if (ink[y * W + xx]) { if (xx < l) l = xx; if (xx > r) r = xx; }
+    if (r - l < 12) continue;
+    const x0 = Math.max(0, l - pad), x1 = Math.min(W, r + pad), w = x1 - x0, h = y1 - y0;
+    // the reader was trained on dark ink on white paper: grey, stretch the contrast, whiten the background, add a margin, enlarge
+    let lo = 255, hi = 0;
+    for (let y = y0; y < y1; y++) for (let xx = x0; xx < x1; xx++) { const v = g[y * W + xx]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    const k = 255 / Math.max(1, hi - lo), m = Math.round(h * 0.4), z = 2;
+    const lc = document.createElement("canvas"); lc.width = (w + 2 * m) * z; lc.height = (h + 2 * m) * z;
+    const t = document.createElement("canvas"); t.width = w + 2 * m; t.height = h + 2 * m;
+    const tx = t.getContext("2d"), id = tx.createImageData(t.width, t.height); id.data.fill(255);
+    for (let y = 0; y < h; y++) for (let xx = 0; xx < w; xx++) {
+      let v = (g[(y + y0) * W + xx + x0] - lo) * k; if (v > 150) v = 255;
+      const i = ((y + m) * t.width + xx + m) * 4; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; }
+    tx.putImageData(id, 0, 0);
+    const lx = lc.getContext("2d"); lx.imageSmoothingQuality = "high"; lx.drawImage(t, 0, 0, lc.width, lc.height);
+    out.push(lc);
+  }
+  return out;
+}
+async function readHandwriting(img, prog) {
+  const lines = hwLines(img);
+  if (!lines.length) return "";
+  const reader = await hwReader(prog), txt = [];
+  for (let i = 0; i < lines.length; i++) {
+    prog(`Reading line ${i + 1} of ${lines.length}`, i / lines.length);
+    const r = await reader(lines[i].toDataURL("image/png"), { max_new_tokens: 32 });
+    const t = (r[0]?.generated_text || "").trim();
+    if (t && /[A-Za-z0-9]/.test(t)) txt.push(t);
+  }
+  return txt.join("\n");
+}
 function parseHandwritten(raw) {
   // free text from iPhone Live Text (handwriting read on the phone), e.g. "Sipho Ndlovu 44M / PMI 1192726 / W267"
   const text = (raw || "").replace(/\r/g, "").replace(/[ \t]+/g, " ");
@@ -675,9 +763,14 @@ function parseHandwritten(raw) {
   const id = fromSAId(text);
   if (id) { out.dob = id.dob; out.sex = id.sex; out.age = ageFrom(id.dob); }
   const noId = all.replace(/\d{13}/g, " ");
-  const pm = noId.match(/(?:PMI|MRN|Hosp(?:ital)?\s*(?:no|number|#)?|File\s*(?:no)?|#)\s*[:.\-]?\s*0*(\d{5,10})\b/i)
+  // handwriting reads "PMI" as PME/PMU/PM1 and puts stray marks in long numbers: allow both
+  const digitsOf = t => t.replace(/\D/g, "").replace(/^0+(?=\d)/, "");
+  const pm = noId.match(/(?:P\s?M\s?[IEUL1l|!]|MRN|Hosp(?:ital)?\s*(?:no|number|#)?|File\s*(?:no)?|#)[^\dA-Za-z\n]{0,4}(\d(?:[\s\-.]?\d){4,11})/i)
     || noId.match(/(?:^|[^\d.\/:])0*([1-9]\d{5,9})(?![\d.\/:])/);
-  if (pm) out.mrn = pm[1];
+  if (pm && digitsOf(pm[1]).length >= 5 && digitsOf(pm[1]).length <= 10) out.mrn = digitsOf(pm[1]);
+  if (!out.mrn) for (const l of lines) { // a line that is mostly one number
+    const d = digitsOf(l), al = l.replace(/[^A-Za-z0-9]/g, "");
+    if (d.length >= 6 && d.length <= 10 && d.length / al.length >= 0.6 && !/\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}/.test(l)) { out.mrn = d; break; } }
   const as = noId.match(/\b(\d{1,3})\s*(?:y(?:rs?|ears?)?(?:\s*o(?:ld)?)?\.?)?\s*[\/,\-]?\s*(M|F|male|female)\b/i)
     || noId.match(/\b(M|F|male|female)\s*[\/,\-]?\s*(\d{1,3})\s*(?:y|yrs?|years?)?\b/i);
   if (as) { const [a, x] = /^\d/.test(as[1]) ? [as[1], as[2]] : [as[2], as[1]];
@@ -1060,8 +1153,10 @@ function renderPatient(id, openSec) {
     <div class="secbody" id="b-det">
       <div class="row" style="gap:8px;justify-content:flex-end"><button type="button" id="hwbtn">${icon("edit")}Handwritten</button><label class="btn primary filebtn">${icon("cam")}Sticker<input type="file" id="stk" accept="image/*"></label></div>
       <div id="hw" hidden class="stack" style="gap:8px">
-        <p class="hint" style="margin:0">Open the photo of the handwritten details in Photos, press and hold on the writing, Select All, Copy. Then paste here.</p>
-        <textarea id="hwtext" rows="4" aria-label="Pasted handwritten details"></textarea>
+        <div class="row" style="gap:8px"><label class="btn primary filebtn">${icon("cam")}Photo of handwriting<input type="file" id="hwphoto" accept="image/*"></label></div>
+        <div class="status" id="hw-st"></div>
+        <p class="hint" style="margin:0">The text it reads appears below. Correct it if needed, or paste text from iPhone Live Text, then tap Fill details.</p>
+        <textarea id="hwtext" rows="4" aria-label="Handwritten details as text">${esc(p.hwText || "")}</textarea>
         <div class="row" style="gap:8px;justify-content:flex-end"><button class="ghost" type="button" id="hwclose">Close</button><button class="primary" type="button" id="hwfill">Fill details</button></div>
       </div>
       <div class="status" id="stk-st"></div>
@@ -1176,7 +1271,23 @@ function renderPatient(id, openSec) {
   // sticker
   $("#hwbtn").onclick = () => { const b = $("#hw"); b.hidden = !b.hidden; if (!b.hidden) $("#hwtext").focus(); };
   $("#hwclose").onclick = () => { $("#hw").hidden = true; };
+  $("#hwphoto").onchange = async e => {
+    const f = e.target.files[0]; if (!f) return; e.target.value = "";
+    const st = $("#hw-st"), prog = (t, v) => { if (!st.isConnected) return; st.className = "status"; st.innerHTML = `${esc(t)}… <span class="bar-p"><i style="width:${Math.round((v || 0) * 100)}%"></i></span>`; };
+    try {
+      const img = await fileToImage(f);
+      const text = await readHandwriting(img, prog);
+      $("#hwtext").value = text; p.hwText = text;
+      if (!text.trim()) { st.className = "status err"; st.textContent = "Couldn't find any writing. Try a closer, straight-on photo in good light."; return; }
+      st.className = "status"; st.textContent = "";
+      $("#hwfill").click();
+    } catch (err) {
+      console.error(err); st.className = "status err";
+      st.textContent = "The handwriting reader didn't start (" + (err.message || err) + "). You can paste or type the details instead.";
+    }
+  };
   $("#hwfill").onclick = async () => {
+    p.hwText = $("#hwtext").value;
     const got = parseHandwritten($("#hwtext").value), keys = ["name", "mrn", "age", "sex", "ward"].filter(k => got[k]);
     if (!keys.length) { const st = $("#stk-st"); st.className = "status err"; st.textContent = "Couldn't pick out any details from that text. Type them in instead."; return; }
     keys.forEach(k => p[k] = got[k]); if (got.dob) p.dob = got.dob;
