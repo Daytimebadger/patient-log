@@ -658,6 +658,39 @@ function parseSticker(raw) {
   Object.keys(out).forEach(k => { if (!out[k]) delete out[k]; });
   return out;
 }
+function parseHandwritten(raw) {
+  // free text from iPhone Live Text (handwriting read on the phone), e.g. "Sipho Ndlovu 44M / PMI 1192726 / W267"
+  const text = (raw || "").replace(/\r/g, "").replace(/[ \t]+/g, " ");
+  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  const out = {}, all = " " + lines.join("  ") + " ";
+  const id = fromSAId(text);
+  if (id) { out.dob = id.dob; out.sex = id.sex; out.age = ageFrom(id.dob); }
+  const noId = all.replace(/\d{13}/g, " ");
+  const pm = noId.match(/(?:PMI|MRN|Hosp(?:ital)?\s*(?:no|number|#)?|File\s*(?:no)?|#)\s*[:.\-]?\s*0*(\d{5,10})\b/i)
+    || noId.match(/(?:^|[^\d.\/:])0*([1-9]\d{5,9})(?![\d.\/:])/);
+  if (pm) out.mrn = pm[1];
+  const as = noId.match(/\b(\d{1,3})\s*(?:y(?:rs?|ears?)?(?:\s*o(?:ld)?)?\.?)?\s*[\/,\-]?\s*(M|F|male|female)\b/i)
+    || noId.match(/\b(M|F|male|female)\s*[\/,\-]?\s*(\d{1,3})\s*(?:y|yrs?|years?)?\b/i);
+  if (as) { const [a, x] = /^\d/.test(as[1]) ? [as[1], as[2]] : [as[2], as[1]];
+    if (+a > 0 && +a < 120 && !out.age) out.age = a + "y"; if (!out.sex) out.sex = /^m/i.test(x) ? "M" : "F"; }
+  if (!out.age) { const a = noId.match(/\b(?:age|aged)\s*[:.]?\s*(\d{1,3})\b|\b(\d{1,3})\s*(?:y\/?o|yrs?|years?\s*old)\b/i); if (a) out.age = (a[1] || a[2]) + "y"; }
+  if (!out.sex) { const x = noId.match(/\b(?:sex|gender)\s*[:.]?\s*(M|F|male|female)\b|\b(male|female)\b/i); if (x) out.sex = /^m/i.test(x[1] || x[2]) ? "M" : "F"; }
+  const wd = noId.match(/\b(?:ward|wd|w)\s*[:.\-]?\s*(\d{1,4}[A-Z]?)\b/i);
+  if (wd) out.ward = wd[1];
+  const skip = /\b(pmi|mrn|ward|hosp|age|sex|gender|dob|id|admit|bed|dr|diagnosis|dx|plan|male|female)\b/i;
+  let name = (text.match(/name\s*[:.\-]\s*([\p{L}'’\- ,]{3,60})/iu) || [])[1];
+  if (!name) for (const l of lines) {
+    const cand = l.replace(/\d.*$/, "").replace(/[,;:\-–\s]+(M|F|male|female)?[,;:\-–\s]*$/i, "").trim();
+    if (!skip.test(cand) && /^[\p{L}'’\-]+(?:\s*,?\s+[\p{L}'’\-]+){1,4}$/u.test(cand)) { name = cand; break; }
+  }
+  if (name) {
+    name = name.replace(/\s+/g, " ").trim().replace(/^(mr|mrs|ms|miss|mstr)\.?\s+/i, "");
+    if (/,/.test(name)) { const [sn, fn] = name.split(/\s*,\s*/); name = (fn ? fn + " " : "") + sn; }
+    out.name = name.split(" ").map(w => w === w.toUpperCase() && w.length > 1 ? w : titleCase(w)).join(" ");
+  }
+  Object.keys(out).forEach(k => { if (!out[k]) delete out[k]; });
+  return out;
+}
 const titleCase = s => s.toLowerCase().replace(/(^|[\s\-'’])(\p{Ll})/gu, (m, a, b) => a + b.toUpperCase());
 
 /* ---------- CT report: text extraction + conclusion finder ---------- */
@@ -1016,7 +1049,12 @@ function renderPatient(id, openSec) {
   <section class="sec cs${openSec === "det" ? " open" : ""}" data-sec="det" aria-labelledby="h-det">
     <button type="button" class="cs-h dethead" aria-expanded="${openSec === "det"}" aria-controls="b-det"><div id="h-det">${detHead(p)}</div></button>
     <div class="secbody" id="b-det">
-      <div class="row" style="gap:8px;justify-content:flex-end"><label class="btn primary filebtn">${icon("cam")}Sticker<input type="file" id="stk" accept="image/*"></label></div>
+      <div class="row" style="gap:8px;justify-content:flex-end"><button type="button" id="hwbtn">${icon("edit")}Handwritten</button><label class="btn primary filebtn">${icon("cam")}Sticker<input type="file" id="stk" accept="image/*"></label></div>
+      <div id="hw" hidden class="stack" style="gap:8px">
+        <p class="hint" style="margin:0">Open the photo of the handwritten details in Photos, press and hold on the writing, Select All, Copy. Then paste here.</p>
+        <textarea id="hwtext" rows="4" aria-label="Pasted handwritten details"></textarea>
+        <div class="row" style="gap:8px;justify-content:flex-end"><button class="ghost" type="button" id="hwclose">Close</button><button class="primary" type="button" id="hwfill">Fill details</button></div>
+      </div>
       <div class="status" id="stk-st"></div>
       ${field("name", "Name and surname", p.name)}
       <div class="grid2">${field("mrn", "File no. (PMI)", p.mrn, 'class="mono" inputmode="numeric"')}${field("age", "Age", p.age || ageFrom(p.dob))}</div>
@@ -1127,6 +1165,17 @@ function renderPatient(id, openSec) {
   };
 
   // sticker
+  $("#hwbtn").onclick = () => { const b = $("#hw"); b.hidden = !b.hidden; if (!b.hidden) $("#hwtext").focus(); };
+  $("#hwclose").onclick = () => { $("#hw").hidden = true; };
+  $("#hwfill").onclick = async () => {
+    const got = parseHandwritten($("#hwtext").value), keys = ["name", "mrn", "age", "sex", "ward"].filter(k => got[k]);
+    if (!keys.length) { const st = $("#stk-st"); st.className = "status err"; st.textContent = "Couldn't pick out any details from that text. Type them in instead."; return; }
+    keys.forEach(k => p[k] = got[k]); if (got.dob) p.dob = got.dob;
+    p.unsure = [...new Set([...(p.unsure || []), ...keys])]; // handwriting: always ask for a check
+    await save(p); renderPatient(id, "det");
+    const nice = { name: "name", mrn: "PMI", age: "age", sex: "gender", ward: "ward" }, st = $("#stk-st");
+    st.className = "status warn"; st.textContent = `Filled ${keys.map(k => nice[k]).join(", ")} from handwriting. Check them (marked in amber).`;
+  };
   $("#stk").onchange = async e => {
     const f = e.target.files[0]; if (!f) return; e.target.value = "";
     const st = $("#stk-st");
@@ -1598,7 +1647,7 @@ function summaryText(p) {
 }
 
 /* ---------- boot ---------- */
-window.__wpl = { parseSticker, findConclusion };
+window.__wpl = { parseSticker, findConclusion, parseHandwritten };
 load().then(() => { route(); backupPrompt(); });
 function backupPrompt() {
   // Weekly: the first time the app is opened on a Friday (or any day if the last backup is over a week old).
