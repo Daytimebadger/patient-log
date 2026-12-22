@@ -462,6 +462,25 @@ function flipBarcode(bc) { // same barcode, viewed upside down
   const c = rotateCanvas(bc.canvas, 180), W = c.width, H = c.height;
   return { text: bc.text, canvas: c, x0: W - bc.x1, x1: W - bc.x0, y: H - bc.y };
 }
+function hasStripes(img) {
+  // quick check for a barcode in any direction: a patch with many dark/light changes one way and few the other
+  const c = drawScaled(img, 700), g = c.getContext("2d", { willReadFrequently: true }), W = c.width, H = c.height;
+  const d = g.getImageData(0, 0, W, H).data, L = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) L[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
+  const B = 48;
+  for (let by = 0; by + B <= H; by += B / 2) for (let bx = 0; bx + B <= W; bx += B / 2) {
+    let lo = 255, hi = 0;
+    for (let y = by; y < by + B; y += 4) for (let x = bx; x < bx + B; x += 4) { const v = L[y * W + x]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    if (hi - lo < 60) continue;
+    const t = (hi + lo) / 2; let h = 0, v = 0;
+    for (const k of [0.3, 0.5, 0.7]) {
+      const y = by + Math.round(B * k), x = bx + Math.round(B * k);
+      for (let i = 1; i < B; i++) { if ((L[y * W + bx + i] < t) !== (L[y * W + bx + i - 1] < t)) h++; if ((L[(by + i) * W + x] < t) !== (L[(by + i - 1) * W + x] < t)) v++; }
+    }
+    if (Math.max(h, v) >= 30 && Math.min(h, v) <= Math.max(h, v) / 4) return true;
+  }
+  return false;
+}
 async function findBarcodeAnyWay(img) {
   // stickers are often photographed sideways; try upright, then turned either way
   const base = drawScaled(img, 2400);
@@ -494,7 +513,7 @@ const normName = n => (n || "").toUpperCase().replace(/[^A-Z]/g, "");
 async function readSticker(img, prog) {
   // Several independent readings of the same label; a field is trusted when readings agree.
   prog("Looking for the barcode", 0.1);
-  const bc = await findBarcodeAnyWay(img);
+  const bc = hasStripes(img) ? await findBarcodeAnyWay(img) : null; // the full search is slow: skip it when nothing looks like a barcode
   const reads = []; let text = "";
   if (bc) {
     for (const b of [bc, flipBarcode(bc)]) {
@@ -553,7 +572,8 @@ async function readSticker(img, prog) {
   else { vote("mrn"); if (got.mrn && !unsure.includes("mrn")) unsure.push("mrn"); }
   for (const k of ["ward", "consultant"]) { const r = reads.find(r => r[k]); if (r) got[k] = r[k]; }
   Object.keys(got).forEach(k => { if (!got[k]) delete got[k]; });
-  return { got, unsure: unsure.filter(k => got[k]), text: (bc ? "Barcode: " + bc.text + "\n\n" : "") + text.trim(), barcode: !!bc };
+  return { got, unsure: unsure.filter(k => got[k]), text: (bc ? "Barcode: " + bc.text + "\n\n" : "") + text.trim(), barcode: !!bc,
+    printed: !!bc || /P\s?M\s?[I1l|]\s*[:;]\s*\d|GENDER\s*[:;]|ID\s*\/\s*Do\s*B/i.test(text) }; // looks like a printed hospital sticker
 }
 function barcodeTop(bc) {
   // walk up from the decoded row while the row still looks like bars (many dark/light flips)
@@ -1151,14 +1171,7 @@ function renderPatient(id, openSec) {
   <section class="sec cs${openSec === "det" ? " open" : ""}" data-sec="det" aria-labelledby="h-det">
     <button type="button" class="cs-h dethead" aria-expanded="${openSec === "det"}" aria-controls="b-det"><div id="h-det">${detHead(p)}</div></button>
     <div class="secbody" id="b-det">
-      <div class="row" style="gap:8px;justify-content:flex-end"><button type="button" id="hwbtn">${icon("edit")}Handwritten</button><label class="btn primary filebtn">${icon("cam")}Sticker<input type="file" id="stk" accept="image/*"></label></div>
-      <div id="hw" hidden class="stack" style="gap:8px">
-        <div class="row" style="gap:8px"><label class="btn primary filebtn">${icon("cam")}Photo of handwriting<input type="file" id="hwphoto" accept="image/*"></label></div>
-        <div class="status" id="hw-st"></div>
-        <p class="hint" style="margin:0">The text it reads appears below. Correct it if needed, or paste text from iPhone Live Text, then tap Fill details.</p>
-        <textarea id="hwtext" rows="4" aria-label="Handwritten details as text">${esc(p.hwText || "")}</textarea>
-        <div class="row" style="gap:8px;justify-content:flex-end"><button class="ghost" type="button" id="hwclose">Close</button><button class="primary" type="button" id="hwfill">Fill details</button></div>
-      </div>
+      <div class="row" style="gap:8px;justify-content:flex-end"><label class="btn primary filebtn">${icon("cam")}Sticker<input type="file" id="stk" accept="image/*"></label></div>
       <div class="status" id="stk-st"></div>
       ${field("name", "Name and surname", p.name)}
       <div class="grid2">${field("mrn", "File no. (PMI)", p.mrn, 'class="mono" inputmode="numeric"')}${field("age", "Age", p.age || ageFrom(p.dob))}</div>
@@ -1269,33 +1282,6 @@ function renderPatient(id, openSec) {
   };
 
   // sticker
-  $("#hwbtn").onclick = () => { const b = $("#hw"); b.hidden = !b.hidden; if (!b.hidden) $("#hwtext").focus(); };
-  $("#hwclose").onclick = () => { $("#hw").hidden = true; };
-  $("#hwphoto").onchange = async e => {
-    const f = e.target.files[0]; if (!f) return; e.target.value = "";
-    const st = $("#hw-st"), prog = (t, v) => { if (!st.isConnected) return; st.className = "status"; st.innerHTML = `${esc(t)}… <span class="bar-p"><i style="width:${Math.round((v || 0) * 100)}%"></i></span>`; };
-    try {
-      const img = await fileToImage(f);
-      const text = await readHandwriting(img, prog);
-      $("#hwtext").value = text; p.hwText = text;
-      if (!text.trim()) { st.className = "status err"; st.textContent = "Couldn't find any writing. Try a closer, straight-on photo in good light."; return; }
-      st.className = "status"; st.textContent = "";
-      $("#hwfill").click();
-    } catch (err) {
-      console.error(err); st.className = "status err";
-      st.textContent = "The handwriting reader didn't start (" + (err.message || err) + "). You can paste or type the details instead.";
-    }
-  };
-  $("#hwfill").onclick = async () => {
-    p.hwText = $("#hwtext").value;
-    const got = parseHandwritten($("#hwtext").value), keys = ["name", "mrn", "age", "sex", "ward"].filter(k => got[k]);
-    if (!keys.length) { const st = $("#stk-st"); st.className = "status err"; st.textContent = "Couldn't pick out any details from that text. Type them in instead."; return; }
-    keys.forEach(k => p[k] = got[k]); if (got.dob) p.dob = got.dob;
-    p.unsure = [...new Set([...(p.unsure || []), ...keys])]; // handwriting: always ask for a check
-    await save(p); renderPatient(id, "det");
-    const nice = { name: "name", mrn: "PMI", age: "age", sex: "gender", ward: "ward" }, st = $("#stk-st");
-    st.className = "status warn"; st.textContent = `Filled ${keys.map(k => nice[k]).join(", ")} from handwriting. Check them (marked in amber).`;
-  };
   $("#stk").onchange = async e => {
     const f = e.target.files[0]; if (!f) return; e.target.value = "";
     const st = $("#stk-st");
@@ -1305,6 +1291,21 @@ function renderPatient(id, openSec) {
       const img = await fileToImage(f);
       p.sticker = drawScaled(img, 1200).toDataURL("image/jpeg", 0.85);
       const res = await readSticker(img, prog), got = res.got;
+      if (!res.printed) { // not a printed sticker: read it as handwriting
+        let text = "";
+        try { text = await readHandwriting(img, (t, v) => prog(t === "Reading" ? "Reading handwriting" : t, v || 0)); }
+        catch (err) { console.error(err); }
+        const hw = parseHandwritten(text), keys = ["name", "mrn", "age", "sex", "ward"].filter(k => hw[k]);
+        if (keys.length >= Object.keys(got).filter(k => ["name", "mrn", "age", "sex"].includes(k)).length) {
+          p.hwText = text; keys.forEach(k => p[k] = hw[k]); if (hw.dob) p.dob = hw.dob;
+          p.unsure = keys; await save(p); renderPatient(id, "det");
+          const nice = { name: "name", mrn: "PMI", age: "age", sex: "gender", ward: "ward" }, s2 = $("#stk-st");
+          s2.className = keys.length ? "status warn" : "status err";
+          s2.textContent = keys.length ? `Read as handwriting. Filled ${keys.map(k => nice[k]).join(", ")}. Check them (marked in amber).`
+            : "Couldn't pick out any details. Try a closer, straight-on photo in good light, or type them in.";
+          return;
+        }
+      }
       p.stickerText = res.text;
       Object.assign(p, got); p.unsure = res.unsure; await save(p);
       renderPatient(id, "det");
